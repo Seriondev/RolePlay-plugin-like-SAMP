@@ -16,7 +16,7 @@ jobs:
             <modelVersion>4.0.0</modelVersion>
             <groupId>id.vizko</groupId>
             <artifactId>VizkoRP</artifactId>
-            <version>1.3</version>
+            <version>1.4</version>
             <properties>
               <maven.compiler.release>21</maven.compiler.release>
               <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -30,12 +30,12 @@ jobs:
                 <version>1.21.11-R0.1-SNAPSHOT</version><scope>provided</scope>
               </dependency>
             </dependencies>
-            <build><finalName>VizkoRP-v1.3</finalName></build>
+            <build><finalName>VizkoRP-v1.4</finalName></build>
           </project>
           VIZKO_EOF
           cat > src/main/resources/plugin.yml <<'VIZKO_EOF'
           name: VizkoRP
-          version: '1.3'
+          version: '1.4'
           main: id.vizko.rp.VizkoRP
           api-version: '1.21'
           commands:
@@ -95,6 +95,15 @@ jobs:
               @Override
               public void onDisable() {
                   if (game != null) game.removeAll();
+              }
+
+              private void save() {
+                  try { data.save(file); }
+                  catch (IOException e) { getLogger().severe("Gagal simpan data: " + e.getMessage()); }
+              }
+
+              static void msg(CommandSender s, String text) {
+                  s.sendMessage(Component.text("[RP] " + text, NamedTextColor.AQUA));
               }
 
               long money(Player p) { return data.getLong(p.getUniqueId() + ".uang", 500); }
@@ -746,6 +755,6 @@ jobs:
         run: mvn -B -U package || (sleep 30 && mvn -B -U package)
       - uses: actions/upload-artifact@v4
         with:
-          name: VizkoRP-v1.3
-          path: target/VizkoRP-v1.3.jar
+          name: VizkoRP-v1.4
+          path: target/VizkoRP-v1.4.jar
           if-no-files-found: error
