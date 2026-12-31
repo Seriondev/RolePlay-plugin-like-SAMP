@@ -1,0 +1,270 @@
+name: build VizkoRP
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Tulis source
+        run: |
+          mkdir -p src/main/java/id/vizko/rp src/main/resources
+          cat > pom.xml <<'VIZKO_EOF'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>id.vizko</groupId>
+            <artifactId>VizkoRP</artifactId>
+            <version>1.1</version>
+            <properties>
+              <maven.compiler.release>21</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository><id>paper</id><url>https://repo.papermc.io/repository/maven-public/</url></repository>
+            </repositories>
+            <dependencies>
+              <dependency>
+                <groupId>io.papermc.paper</groupId><artifactId>paper-api</artifactId>
+                <version>1.21.11-R0.1-SNAPSHOT</version><scope>provided</scope>
+              </dependency>
+            </dependencies>
+            <build><finalName>VizkoRP-v1.1</finalName></build>
+          </project>
+          VIZKO_EOF
+          cat > src/main/resources/plugin.yml <<'VIZKO_EOF'
+          name: VizkoRP
+          version: '1.1'
+          main: id.vizko.rp.VizkoRP
+          api-version: '1.21'
+          commands:
+            nama: {usage: "/nama <Nama_Karakter>"}
+            saldo: {usage: "/saldo"}
+            bayar: {usage: "/bayar <player> <jumlah>"}
+            uang: {usage: "/uang <player> <jumlah>", permission: vizko.staff}
+            map: {usage: "/map <place|move|rotate|scale|delete|info>", permission: vizko.staff}
+          permissions:
+            vizko.staff: {default: op}
+          VIZKO_EOF
+          cat > src/main/java/id/vizko/rp/VizkoRP.java <<'VIZKO_EOF'
+          package id.vizko.rp;
+
+          import java.io.File;
+          import java.io.IOException;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.player.PlayerJoinEvent;
+          import org.bukkit.plugin.java.JavaPlugin;
+
+          public class VizkoRP extends JavaPlugin implements Listener {
+              private File file;
+              private YamlConfiguration data;
+
+              @Override
+              public void onEnable() {
+                  file = new File(getDataFolder(), "data.yml");
+                  data = YamlConfiguration.loadConfiguration(file);
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getCommand("map").setExecutor(new MapCommand());
+              }
+
+              private void save() {
+                  try { data.save(file); }
+                  catch (IOException e) { getLogger().severe("Gagal simpan data: " + e.getMessage()); }
+              }
+
+              static void msg(CommandSender s, String text) {
+                  s.sendMessage(Component.text("[RP] " + text, NamedTextColor.AQUA));
+              }
+
+              private long money(Player p) { return data.getLong(p.getUniqueId() + ".uang", 500); }
+
+              private void setMoney(Player p, long v) {
+                  data.set(p.getUniqueId() + ".uang", v);
+                  save();
+              }
+
+              private void applyName(Player p) {
+                  String n = data.getString(p.getUniqueId() + ".nama");
+                  if (n == null) { msg(p, "Buat nama karakter: /nama Nama_Belakang"); return; }
+                  Component c = Component.text(n.replace('_', ' '));
+                  p.displayName(c);
+                  p.playerListName(c);
+              }
+
+              @EventHandler
+              public void onJoin(PlayerJoinEvent e) { applyName(e.getPlayer()); }
+
+              @Override
+              public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+                  String name = cmd.getName();
+                  if (name.equals("uang")) {
+                      if (a.length != 2) return false;
+                      Player t = getServer().getPlayerExact(a[0]);
+                      long v = parse(a[1]);
+                      if (t == null || v <= 0) { msg(s, "Player offline atau jumlah salah."); return true; }
+                      setMoney(t, money(t) + v);
+                      msg(s, "Terkirim $" + v + " ke " + t.getName());
+                      return true;
+                  }
+                  if (!(s instanceof Player p)) return true;
+                  switch (name) {
+                      case "nama" -> {
+                          if (a.length != 1 || !a[0].matches("[A-Z][a-z]{1,11}_[A-Z][a-z]{1,11}")) {
+                              msg(p, "Format: Nama_Belakang, contoh Budi_Santoso");
+                          } else if (data.contains(p.getUniqueId() + ".nama")) {
+                              msg(p, "Nama karakter sudah dibuat.");
+                          } else {
+                              data.set(p.getUniqueId() + ".nama", a[0]);
+                              save();
+                              applyName(p);
+                              msg(p, "Selamat datang!");
+                          }
+                      }
+                      case "saldo" -> msg(p, "Uang kamu: $" + money(p));
+                      case "bayar" -> {
+                          if (a.length != 2) return false;
+                          Player t = getServer().getPlayerExact(a[0]);
+                          long v = parse(a[1]);
+                          if (t == null || t == p || v <= 0 || v > money(p)) {
+                              msg(p, "Gagal: cek nama, jumlah, dan saldo.");
+                          } else if (!t.getWorld().equals(p.getWorld())
+                                  || t.getLocation().distanceSquared(p.getLocation()) > 25) {
+                              msg(p, "Harus dekat (maks 5 block).");
+                          } else {
+                              setMoney(p, money(p) - v);
+                              setMoney(t, money(t) + v);
+                              msg(p, "Kamu bayar $" + v);
+                              msg(t, "Kamu terima $" + v + " dari " + p.getName());
+                          }
+                      }
+                      default -> { return false; }
+                  }
+                  return true;
+              }
+
+              private static long parse(String s) {
+                  try {
+                      long v = Long.parseLong(s);
+                      return v <= 1_000_000_000L ? v : -1;
+                  } catch (NumberFormatException e) { return -1; }
+              }
+          }
+          VIZKO_EOF
+          cat > src/main/java/id/vizko/rp/MapCommand.java <<'VIZKO_EOF'
+          package id.vizko.rp;
+
+          import java.util.Comparator;
+          import java.util.List;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.entity.BlockDisplay;
+          import org.bukkit.entity.Player;
+          import org.bukkit.util.Transformation;
+          import org.joml.Quaternionf;
+          import org.joml.Vector3f;
+
+          public class MapCommand implements CommandExecutor, TabCompleter {
+              private static final String TAG = "vizkomap";
+
+              private BlockDisplay nearest(Player p) {
+                  return p.getNearbyEntities(6, 6, 6).stream()
+                      .filter(e -> e instanceof BlockDisplay && e.getScoreboardTags().contains(TAG))
+                      .map(e -> (BlockDisplay) e)
+                      .min(Comparator.comparingDouble(e -> e.getLocation().distanceSquared(p.getLocation())))
+                      .orElse(null);
+              }
+
+              private static void scale(BlockDisplay d, float x, float y, float z) {
+                  d.setTransformation(new Transformation(new Vector3f(-x / 2, 0, -z / 2),
+                      new Quaternionf(), new Vector3f(x, y, z), new Quaternionf()));
+              }
+
+              private static float num(String s) {
+                  float f = Float.parseFloat(s);
+                  if (!Float.isFinite(f) || Math.abs(f) > 360) throw new NumberFormatException();
+                  return f;
+              }
+
+              @Override
+              public boolean onCommand(CommandSender s, Command c, String label, String[] a) {
+                  if (!(s instanceof Player p) || a.length == 0) return false;
+                  try {
+                      if (a[0].equalsIgnoreCase("place")) {
+                          Material m = a.length > 1 ? Material.matchMaterial(a[1])
+                                                    : p.getInventory().getItemInMainHand().getType();
+                          if (m == null || !m.isBlock() || m.isAir()) {
+                              VizkoRP.msg(p, "Pegang block atau ketik /map place <block>");
+                              return true;
+                          }
+                          Location l = p.getLocation();
+                          l.setYaw(Math.round(l.getYaw() / 90f) * 90f);
+                          l.setPitch(0);
+                          p.getWorld().spawn(l, BlockDisplay.class, d -> {
+                              d.setBlock(m.createBlockData());
+                              d.addScoreboardTag(TAG);
+                              scale(d, 1, 1, 1);
+                          });
+                          VizkoRP.msg(p, "Object ditaruh.");
+                          return true;
+                      }
+                      BlockDisplay d = nearest(p);
+                      if (d == null) { VizkoRP.msg(p, "Tidak ada object dalam 6 block."); return true; }
+                      switch (a[0].toLowerCase()) {
+                          case "move" -> {
+                              if (a.length != 4) return false;
+                              d.teleport(d.getLocation().add(num(a[1]), num(a[2]), num(a[3])));
+                          }
+                          case "rotate" -> {
+                              if (a.length != 2) return false;
+                              d.setRotation(d.getLocation().getYaw() + num(a[1]), 0);
+                          }
+                          case "scale" -> {
+                              if (a.length != 2 && a.length != 4) return false;
+                              float x = num(a[1]);
+                              float y = a.length == 4 ? num(a[2]) : x;
+                              float z = a.length == 4 ? num(a[3]) : x;
+                              if (Math.min(x, Math.min(y, z)) <= 0 || Math.max(x, Math.max(y, z)) > 32) {
+                                  VizkoRP.msg(p, "Scale harus di atas 0 sampai 32.");
+                                  return true;
+                              }
+                              scale(d, x, y, z);
+                          }
+                          case "delete" -> d.remove();
+                          case "info" -> { }
+                          default -> { return false; }
+                      }
+                      VizkoRP.msg(p, d.getBlock().getMaterial().name() + " @ " + d.getLocation().getBlockX()
+                          + " " + d.getLocation().getBlockY() + " " + d.getLocation().getBlockZ());
+                  } catch (NumberFormatException e) {
+                      VizkoRP.msg(p, "Angka tidak valid.");
+                  }
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(CommandSender s, Command c, String label, String[] a) {
+                  if (a.length != 1) return List.of();
+                  return List.of("place", "move", "rotate", "scale", "delete", "info").stream()
+                      .filter(x -> x.startsWith(a[0].toLowerCase())).toList();
+              }
+          }
+          VIZKO_EOF
+      - name: Compile
+        run: mvn -B -U package || (sleep 30 && mvn -B -U package)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VizkoRP-v1.1
+          path: target/VizkoRP-v1.1.jar
+          if-no-files-found: error
