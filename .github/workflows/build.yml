@@ -16,7 +16,7 @@ jobs:
             <modelVersion>4.0.0</modelVersion>
             <groupId>id.vizko</groupId>
             <artifactId>VizkoRP</artifactId>
-            <version>1.1</version>
+            <version>1.3</version>
             <properties>
               <maven.compiler.release>21</maven.compiler.release>
               <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -30,12 +30,12 @@ jobs:
                 <version>1.21.11-R0.1-SNAPSHOT</version><scope>provided</scope>
               </dependency>
             </dependencies>
-            <build><finalName>VizkoRP-v1.1</finalName></build>
+            <build><finalName>VizkoRP-v1.3</finalName></build>
           </project>
           VIZKO_EOF
           cat > src/main/resources/plugin.yml <<'VIZKO_EOF'
           name: VizkoRP
-          version: '1.1'
+          version: '1.3'
           main: id.vizko.rp.VizkoRP
           api-version: '1.21'
           commands:
@@ -44,6 +44,14 @@ jobs:
             bayar: {usage: "/bayar <player> <jumlah>"}
             uang: {usage: "/uang <player> <jumlah>", permission: vizko.staff}
             map: {usage: "/map <place|move|rotate|scale|delete|info>", permission: vizko.staff}
+            setlokasi: {usage: "/setlokasi <nama>", permission: vizko.staff}
+            lokasi: {usage: "/lokasi <nama>", permission: vizko.staff}
+            senjata: {usage: "/senjata <pistol|smg|shotgun|sniper>"}
+            peluru: {usage: "/peluru"}
+            beli: {usage: "/beli <motor|mobil|pickup|truk>"}
+            garasi: {usage: "/garasi <tipe>"}
+            simpan: {usage: "/simpan"}
+            kerja: {usage: "/kerja <trucker|kurir|penambang|batal>"}
           permissions:
             vizko.staff: {default: op}
           VIZKO_EOF
@@ -64,6 +72,7 @@ jobs:
           import org.bukkit.plugin.java.JavaPlugin;
 
           public class VizkoRP extends JavaPlugin implements Listener {
+              private Game game;
               private File file;
               private YamlConfiguration data;
 
@@ -73,21 +82,46 @@ jobs:
                   data = YamlConfiguration.loadConfiguration(file);
                   getServer().getPluginManager().registerEvents(this, this);
                   getCommand("map").setExecutor(new MapCommand());
+                  game = new Game(this);
+                  getServer().getPluginManager().registerEvents(game, this);
+                  for (String c : new String[]{"setlokasi", "lokasi", "beli", "garasi", "simpan", "kerja"})
+                      getCommand(c).setExecutor(game);
+                  Guns guns = new Guns(this);
+                  getServer().getPluginManager().registerEvents(guns, this);
+                  getCommand("senjata").setExecutor(guns);
+                  getCommand("peluru").setExecutor(guns);
               }
 
-              private void save() {
-                  try { data.save(file); }
-                  catch (IOException e) { getLogger().severe("Gagal simpan data: " + e.getMessage()); }
+              @Override
+              public void onDisable() {
+                  if (game != null) game.removeAll();
               }
 
-              static void msg(CommandSender s, String text) {
-                  s.sendMessage(Component.text("[RP] " + text, NamedTextColor.AQUA));
-              }
-
-              private long money(Player p) { return data.getLong(p.getUniqueId() + ".uang", 500); }
+              long money(Player p) { return data.getLong(p.getUniqueId() + ".uang", 500); }
 
               private void setMoney(Player p, long v) {
                   data.set(p.getUniqueId() + ".uang", v);
+                  save();
+              }
+
+              org.bukkit.Location spot(String n) { return data.getLocation("lokasi." + n); }
+
+              java.util.Set<String> spots() {
+                  var s = data.getConfigurationSection("lokasi");
+                  return s == null ? java.util.Set.of() : s.getKeys(false);
+              }
+
+              void setSpot(String n, org.bukkit.Location l) {
+                  data.set("lokasi." + n, l);
+                  save();
+              }
+
+              void addMoney(Player p, long v) { setMoney(p, money(p) + v); }
+
+              boolean owns(Player p, String t) { return data.getBoolean(p.getUniqueId() + ".garasi." + t); }
+
+              void addOwned(Player p, String t) {
+                  data.set(p.getUniqueId() + ".garasi." + t, true);
                   save();
               }
 
@@ -261,10 +295,457 @@ jobs:
               }
           }
           VIZKO_EOF
+          cat > src/main/java/id/vizko/rp/Guns.java <<'VIZKO_EOF'
+          package id.vizko.rp;
+
+          import java.util.*;
+          import net.kyori.adventure.text.Component;
+          import org.bukkit.*;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.player.PlayerInteractEntityEvent;
+          import org.bukkit.event.player.PlayerInteractEvent;
+          import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+          import org.bukkit.persistence.PersistentDataType;
+          import org.bukkit.util.RayTraceResult;
+          import org.bukkit.util.Vector;
+
+          public class Guns implements CommandExecutor, Listener {
+              enum Gun {
+                  PISTOL(Material.IRON_HOE, 800, 100, 12, 5, 6, 1, 0.01, 40),
+                  SMG(Material.STONE_HOE, 2000, 200, 30, 3, 4, 1, 0.04, 40),
+                  SHOTGUN(Material.GOLDEN_HOE, 2500, 250, 6, 18, 3, 6, 0.09, 16),
+                  SNIPER(Material.NETHERITE_HOE, 6000, 400, 5, 30, 18, 1, 0.0, 100);
+                  final Material item; final long price, ammoPrice;
+                  final int clip, delay, damage, pellets, range; final double spread;
+                  Gun(Material item, long price, long ammoPrice, int clip, int delay, int damage,
+                      int pellets, double spread, int range) {
+                      this.item = item; this.price = price; this.ammoPrice = ammoPrice; this.clip = clip;
+                      this.delay = delay; this.damage = damage; this.pellets = pellets;
+                      this.spread = spread; this.range = range;
+                  }
+              }
+
+              private final VizkoRP plugin;
+              private final NamespacedKey gunKey, clipKey, spareKey;
+              private final Random random = new Random();
+              private final Set<UUID> reloading = new HashSet<>();
+
+              Guns(VizkoRP plugin) {
+                  this.plugin = plugin;
+                  gunKey = new NamespacedKey(plugin, "gun");
+                  clipKey = new NamespacedKey(plugin, "clip");
+                  spareKey = new NamespacedKey(plugin, "spare");
+              }
+
+              private Gun gunOf(ItemStack i) {
+                  if (i == null || !i.hasItemMeta()) return null;
+                  String id = i.getItemMeta().getPersistentDataContainer().get(gunKey, PersistentDataType.STRING);
+                  return id == null ? null : Gun.valueOf(id);
+              }
+
+              private int get(ItemStack i, NamespacedKey k) {
+                  return i.getItemMeta().getPersistentDataContainer().getOrDefault(k, PersistentDataType.INTEGER, 0);
+              }
+
+              private void set(ItemStack i, Gun g, int clip, int spare) {
+                  ItemMeta m = i.getItemMeta();
+                  m.getPersistentDataContainer().set(gunKey, PersistentDataType.STRING, g.name());
+                  m.getPersistentDataContainer().set(clipKey, PersistentDataType.INTEGER, clip);
+                  m.getPersistentDataContainer().set(spareKey, PersistentDataType.INTEGER, spare);
+                  m.displayName(Component.text(g.name() + " [" + clip + "/" + spare + "]"));
+                  i.setItemMeta(m);
+              }
+
+              @Override
+              public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+                  if (!(s instanceof Player p)) return true;
+                  if (cmd.getName().equals("peluru")) {
+                      ItemStack i = p.getInventory().getItemInMainHand();
+                      Gun g = gunOf(i);
+                      if (g == null) VizkoRP.msg(p, "Pegang senjatanya dulu.");
+                      else if (get(i, spareKey) >= g.clip * 10) VizkoRP.msg(p, "Peluru cadangan penuh.");
+                      else if (plugin.money(p) < g.ammoPrice) VizkoRP.msg(p, "Uang kurang.");
+                      else {
+                          plugin.addMoney(p, -g.ammoPrice);
+                          set(i, g, get(i, clipKey), get(i, spareKey) + g.clip * 3);
+                          VizkoRP.msg(p, "Beli 3 magazen.");
+                      }
+                      return true;
+                  }
+                  Gun g = Arrays.stream(Gun.values())
+                      .filter(x -> a.length == 1 && x.name().equalsIgnoreCase(a[0])).findFirst().orElse(null);
+                  if (g == null) VizkoRP.msg(p, "pistol $800, smg $2000, shotgun $2500, sniper $6000");
+                  else if (plugin.money(p) < g.price) VizkoRP.msg(p, "Uang kurang.");
+                  else if (p.getInventory().firstEmpty() < 0) VizkoRP.msg(p, "Inventory penuh.");
+                  else {
+                      plugin.addMoney(p, -g.price);
+                      ItemStack i = new ItemStack(g.item);
+                      set(i, g, g.clip, g.clip * 2);
+                      p.getInventory().addItem(i);
+                      VizkoRP.msg(p, "Klik kanan tembak, tombol F reload.");
+                  }
+                  return true;
+              }
+
+              private void shoot(Player p) {
+                  ItemStack i = p.getInventory().getItemInMainHand();
+                  Gun g = gunOf(i);
+                  if (g == null || reloading.contains(p.getUniqueId()) || p.hasCooldown(g.item)) return;
+                  int clip = get(i, clipKey);
+                  if (clip <= 0) { p.sendActionBar(Component.text("Kosong, tekan F")); return; }
+                  p.setCooldown(g.item, g.delay);
+                  set(i, g, clip - 1, get(i, spareKey));
+                  p.getWorld().playSound(p.getLocation(), Sound.ENTITY_FIREWORK_ROCKET_BLAST, 1f, 1.2f);
+                  Location eye = p.getEyeLocation();
+                  Map<LivingEntity, Double> hits = new HashMap<>();
+                  for (int n = 0; n < g.pellets; n++) {
+                      Vector dir = eye.getDirection().add(new Vector(random.nextGaussian(),
+                          random.nextGaussian(), random.nextGaussian()).multiply(g.spread)).normalize();
+                      RayTraceResult r = p.getWorld().rayTrace(eye, dir, g.range, FluidCollisionMode.NEVER, true, 0.1,
+                          e -> e != p && e instanceof LivingEntity && !(e instanceof ArmorStand)
+                              && !(e instanceof Player o && o.getGameMode() == GameMode.SPECTATOR));
+                      if (r != null && r.getHitEntity() instanceof LivingEntity t)
+                          hits.merge(t, (double) g.damage, Double::sum);
+                  }
+                  hits.forEach((t, d) -> t.damage(d, p));
+                  p.sendActionBar(Component.text(g.name() + " " + (clip - 1) + "/" + get(i, spareKey)));
+              }
+
+              @EventHandler
+              public void onUse(PlayerInteractEvent e) {
+                  if (e.getHand() != EquipmentSlot.HAND || gunOf(e.getItem()) == null) return;
+                  if (e.getAction() == Action.RIGHT_CLICK_AIR || e.getAction() == Action.RIGHT_CLICK_BLOCK) {
+                      e.setCancelled(true);
+                      shoot(e.getPlayer());
+                  }
+              }
+
+              @EventHandler
+              public void onUseEntity(PlayerInteractEntityEvent e) {
+                  if (e.getHand() != EquipmentSlot.HAND
+                          || gunOf(e.getPlayer().getInventory().getItemInMainHand()) == null) return;
+                  e.setCancelled(true);
+                  shoot(e.getPlayer());
+              }
+
+              @EventHandler
+              public void onReload(PlayerSwapHandItemsEvent e) {
+                  Player p = e.getPlayer();
+                  ItemStack i = p.getInventory().getItemInMainHand();
+                  Gun g = gunOf(i);
+                  if (g == null) return;
+                  e.setCancelled(true);
+                  int slot = p.getInventory().getHeldItemSlot();
+                  if (get(i, clipKey) >= g.clip || get(i, spareKey) <= 0 || !reloading.add(p.getUniqueId())) return;
+                  p.sendActionBar(Component.text("Reload..."));
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      reloading.remove(p.getUniqueId());
+                      ItemStack now = p.getInventory().getItem(slot);
+                      if (!p.isOnline() || p.getInventory().getHeldItemSlot() != slot || gunOf(now) != g) return;
+                      int take = Math.min(g.clip - get(now, clipKey), get(now, spareKey));
+                      set(now, g, get(now, clipKey) + take, get(now, spareKey) - take);
+                      p.sendActionBar(Component.text("Siap"));
+                  }, 40);
+              }
+          }
+          VIZKO_EOF
+          cat > src/main/java/id/vizko/rp/Game.java <<'VIZKO_EOF'
+          package id.vizko.rp;
+
+          import io.papermc.paper.entity.TeleportFlag;
+          import java.util.*;
+          import org.bukkit.*;
+          import org.bukkit.block.Block;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.entity.*;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.BlockBreakEvent;
+          import org.bukkit.event.block.BlockPlaceEvent;
+          import org.bukkit.event.player.PlayerInteractEntityEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.util.Transformation;
+          import org.joml.Quaternionf;
+          import org.joml.Vector3f;
+
+          public class Game implements CommandExecutor, Listener {
+              enum Type {
+                  MOTOR(400, 0.7), MOBIL(1500, 0.65), PICKUP(2500, 0.55), TRUK(5000, 0.4);
+                  final long price; final double max;
+                  Type(long price, double max) { this.price = price; this.max = max; }
+              }
+
+              static class Car {
+                  Type type; BlockDisplay seat; Interaction click;
+                  final List<Entity> parts = new ArrayList<>();
+                  double speed; float yaw;
+              }
+
+              record Job(String name, String label, Location target) {}
+
+              private final VizkoRP plugin;
+              private final Map<UUID, Car> cars = new HashMap<>();
+              private final Map<UUID, Job> jobs = new HashMap<>();
+              private final Random random = new Random();
+
+              Game(VizkoRP plugin) {
+                  this.plugin = plugin;
+                  Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1, 1);
+              }
+
+              // ---------- kendaraan ----------
+              private BlockDisplay box(Location l, Material m, float x, float y, float z, float w, float h, float d) {
+                  return l.getWorld().spawn(l, BlockDisplay.class, e -> {
+                      e.setBlock(m.createBlockData());
+                      e.setPersistent(false);
+                      e.setTeleportDuration(2);
+                      e.setTransformation(new Transformation(new Vector3f(x - w / 2, y - 0.6f, z - d / 2),
+                          new Quaternionf(), new Vector3f(w, h, d), new Quaternionf()));
+                  });
+              }
+
+              private void spawn(Player p, Type type) {
+                  remove(p.getUniqueId());
+                  Car c = new Car();
+                  c.type = type;
+                  c.yaw = p.getLocation().getYaw();
+                  Location l = p.getLocation().add(0, 0.6, 0);
+                  l.setYaw(c.yaw);
+                  l.setPitch(0);
+                  c.seat = box(l, Material.BLACK_CONCRETE, 0, 0.35f, 0, 0.5f, 0.15f, 0.5f);
+                  List<BlockDisplay> b = new ArrayList<>();
+                  Material wheel = Material.BLACK_CONCRETE;
+                  if (type == Type.MOTOR) {
+                      b.add(box(l, wheel, 0, 0, 0.7f, 0.2f, 0.6f, 0.6f));
+                      b.add(box(l, wheel, 0, 0, -0.7f, 0.2f, 0.6f, 0.6f));
+                      b.add(box(l, Material.RED_CONCRETE, 0, 0.3f, 0, 0.35f, 0.35f, 1.3f));
+                      b.add(box(l, Material.GRAY_CONCRETE, 0, 0.65f, 0.55f, 0.8f, 0.1f, 0.1f));
+                  } else {
+                      float len = type == Type.TRUK ? 5f : 3f;
+                      for (float x : new float[]{-0.85f, 0.85f})
+                          for (float z : new float[]{len / 2 - 0.5f, -len / 2 + 0.5f})
+                              b.add(box(l, wheel, x, 0, z, 0.3f, 0.65f, 0.65f));
+                      Material body = type == Type.MOBIL ? Material.BLUE_CONCRETE
+                          : type == Type.PICKUP ? Material.RED_CONCRETE : Material.YELLOW_CONCRETE;
+                      b.add(box(l, body, 0, 0.25f, 0, 1.7f, 0.3f, len));
+                      if (type == Type.MOBIL) {
+                          b.add(box(l, Material.LIGHT_BLUE_STAINED_GLASS, 0, 0.55f, -0.2f, 1.5f, 0.8f, 1.4f));
+                          b.add(box(l, body, 0, 1.35f, -0.2f, 1.55f, 0.12f, 1.45f));
+                      } else {
+                          b.add(box(l, Material.LIGHT_BLUE_STAINED_GLASS, 0, 0.55f, len / 2 - 1f, 1.6f, 1f, 1f));
+                          if (type == Type.TRUK)
+                              b.add(box(l, Material.WHITE_CONCRETE, 0, 0.6f, -1.2f, 1.8f, 1.8f, 2.5f));
+                          else {
+                              b.add(box(l, body, -0.8f, 0.55f, -0.9f, 0.1f, 0.4f, 1.2f));
+                              b.add(box(l, body, 0.8f, 0.55f, -0.9f, 0.1f, 0.4f, 1.2f));
+                          }
+                      }
+                  }
+                  c.parts.addAll(b);
+                  c.click = l.getWorld().spawn(l, Interaction.class, e -> {
+                      e.setPersistent(false);
+                      e.setInteractionWidth(1.8f);
+                      e.setInteractionHeight(1.2f);
+                  });
+                  c.parts.add(c.click);
+                  cars.put(p.getUniqueId(), c);
+                  c.seat.addPassenger(p);
+              }
+
+              private void remove(UUID id) {
+                  Car c = cars.remove(id);
+                  if (c == null) return;
+                  c.parts.forEach(Entity::remove);
+                  c.seat.remove();
+              }
+
+              void removeAll() { new ArrayList<>(cars.keySet()).forEach(this::remove); }
+
+              private static boolean free(Location l, double y) {
+                  return l.getWorld().getBlockAt(l.getBlockX(), (int) Math.floor(y), l.getBlockZ()).isPassable();
+              }
+
+              private void drive(Player p, Car c) {
+                  boolean riding = c.seat.getPassengers().contains(p);
+                  Input in = p.getCurrentInput();
+                  if (riding && in.isForward()) c.speed = Math.min(c.type.max, c.speed + 0.02);
+                  else if (riding && in.isBackward()) c.speed = Math.max(-0.2, c.speed - 0.04);
+                  else c.speed *= riding ? 0.95 : 0.7;
+                  if (Math.abs(c.speed) < 0.01) c.speed = 0;
+                  if (riding && c.speed != 0) {
+                      float turn = (float) (Math.signum(c.speed) * 4);
+                      if (in.isLeft()) c.yaw -= turn;
+                      if (in.isRight()) c.yaw += turn;
+                  }
+                  Location l = c.seat.getLocation();
+                  double ground = l.getY() - 0.6;
+                  double rad = Math.toRadians(c.yaw);
+                  Location next = l.clone().add(-Math.sin(rad) * c.speed, 0, Math.cos(rad) * c.speed);
+                  double nose = (c.type == Type.TRUK ? 2.6 : 1.6) * Math.signum(c.speed);
+                  Location front = next.clone().add(-Math.sin(rad) * nose, 0, Math.cos(rad) * nose);
+                  if (!next.getWorld().isChunkLoaded(front.getBlockX() >> 4, front.getBlockZ() >> 4)) return;
+                  double y = ground;
+                  if (!free(front, ground + 0.1)) {
+                      if (free(front, ground + 1.1) && free(front, ground + 2.1)) y = Math.floor(ground + 0.1) + 1;
+                      else { c.speed = 0; next = l.clone(); }
+                  } else if (free(next, ground - 0.1)) {
+                      y = Math.max(Math.floor(ground - 0.1), ground - 0.5);
+                  }
+                  next.setY(y + 0.6);
+                  next.setYaw(c.yaw);
+                  next.setPitch(0);
+                  c.seat.teleport(next, TeleportFlag.EntityState.RETAIN_PASSENGERS);
+                  for (Entity e : c.parts) e.teleport(next);
+              }
+
+              // ---------- pekerjaan ----------
+              private void tick() {
+                  for (Map.Entry<UUID, Car> e : new ArrayList<>(cars.entrySet())) {
+                      Player p = Bukkit.getPlayer(e.getKey());
+                      if (p == null || !e.getValue().seat.isValid()
+                              || !p.getWorld().equals(e.getValue().seat.getWorld())) remove(e.getKey());
+                      else drive(p, e.getValue());
+                  }
+                  for (Map.Entry<UUID, Job> e : new ArrayList<>(jobs.entrySet())) {
+                      Player p = Bukkit.getPlayer(e.getKey());
+                      Job j = e.getValue();
+                      if (p == null || j.target() == null) continue;
+                      Car c = cars.get(e.getKey());
+                      Type need = j.name().equals("trucker") ? Type.TRUK : Type.MOTOR;
+                      if (!p.getWorld().equals(j.target().getWorld())) continue;
+                      double dist = p.getLocation().distance(j.target());
+                      p.sendActionBar(net.kyori.adventure.text.Component.text("Tujuan: " + j.label()
+                          + " | " + (int) dist + " m | X " + j.target().getBlockX() + " Z " + j.target().getBlockZ()));
+                      if (dist < 10 && c != null && c.type == need && c.seat.getPassengers().contains(p)) {
+                          long pay = need == Type.TRUK ? 300 : 150;
+                          plugin.addMoney(p, pay);
+                          jobs.remove(e.getKey());
+                          remove(e.getKey());
+                          VizkoRP.msg(p, "Antaran selesai, dapat $" + pay);
+                      }
+                  }
+              }
+
+              private void startJob(Player p, String name) {
+                  if (name.equals("batal")) {
+                      jobs.remove(p.getUniqueId());
+                      remove(p.getUniqueId());
+                      VizkoRP.msg(p, "Kerja dibatalkan.");
+                      return;
+                  }
+                  if (name.equals("penambang")) {
+                      Location t = plugin.spot("tambang");
+                      if (t == null) { VizkoRP.msg(p, "Staff belum set: /setlokasi tambang"); return; }
+                      remove(p.getUniqueId());
+                      jobs.put(p.getUniqueId(), new Job(name, "tambang", null));
+                      VizkoRP.msg(p, "Tambang iron ore di X " + t.getBlockX() + " Z " + t.getBlockZ());
+                  } else if (name.equals("trucker") || name.equals("kurir")) {
+                      List<String> far = plugin.spots().stream().filter(n -> {
+                          Location l = plugin.spot(n);
+                          return !n.equals("tambang") && l != null && p.getWorld().equals(l.getWorld())
+                              && p.getLocation().distance(l) > 100;
+                      }).toList();
+                      if (far.isEmpty()) { VizkoRP.msg(p, "Belum ada tujuan yang jaraknya di atas 100 block."); return; }
+                      String pick = far.get(random.nextInt(far.size()));
+                      jobs.put(p.getUniqueId(), new Job(name, pick, plugin.spot(pick)));
+                      spawn(p, name.equals("trucker") ? Type.TRUK : Type.MOTOR);
+                  } else VizkoRP.msg(p, "/kerja <trucker|kurir|penambang|batal>");
+              }
+
+              @Override
+              public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
+                  if (!(s instanceof Player p)) return true;
+                  switch (cmd.getName()) {
+                      case "setlokasi" -> {
+                          if (a.length == 1 && a[0].matches("[a-z0-9_]{1,24}")) {
+                              plugin.setSpot(a[0], p.getLocation());
+                              VizkoRP.msg(p, "Lokasi " + a[0] + " disimpan.");
+                          } else VizkoRP.msg(p, "/setlokasi <nama_huruf_kecil>");
+                      }
+                      case "lokasi" -> {
+                          Location l = a.length == 1 ? plugin.spot(a[0]) : null;
+                          if (l != null && l.getWorld() != null) p.teleport(l);
+                          else VizkoRP.msg(p, "Lokasi: " + String.join(", ", plugin.spots()));
+                      }
+                      case "beli", "garasi" -> {
+                          Type type = Arrays.stream(Type.values())
+                              .filter(t -> a.length == 1 && t.name().equalsIgnoreCase(a[0])).findFirst().orElse(null);
+                          if (type == null) {
+                              VizkoRP.msg(p, "motor $400, mobil $1500, pickup $2500, truk $5000");
+                          } else if (cmd.getName().equals("beli")) {
+                              if (plugin.owns(p, type.name())) VizkoRP.msg(p, "Sudah punya.");
+                              else if (plugin.money(p) < type.price) VizkoRP.msg(p, "Uang kurang.");
+                              else {
+                                  plugin.addMoney(p, -type.price);
+                                  plugin.addOwned(p, type.name());
+                                  VizkoRP.msg(p, "Berhasil beli. Ambil: /garasi " + a[0]);
+                              }
+                          } else if (!plugin.owns(p, type.name())) VizkoRP.msg(p, "Belum punya, /beli dulu.");
+                          else if (jobs.containsKey(p.getUniqueId())) VizkoRP.msg(p, "Selesaikan kerja atau /kerja batal.");
+                          else if (!p.isInsideVehicle()) spawn(p, type);
+                      }
+                      case "simpan" -> remove(p.getUniqueId());
+                      case "kerja" -> startJob(p, a.length == 1 ? a[0].toLowerCase() : "");
+                      default -> { return false; }
+                  }
+                  return true;
+              }
+
+              private boolean nearMine(Location l) {
+                  Location t = plugin.spot("tambang");
+                  return t != null && l.getWorld().equals(t.getWorld()) && l.distance(t) <= 20;
+              }
+
+              // ---------- event ----------
+              @EventHandler
+              public void onClick(PlayerInteractEntityEvent e) {
+                  Car c = cars.get(e.getPlayer().getUniqueId());
+                  if (c != null && e.getRightClicked().equals(c.click)) c.seat.addPassenger(e.getPlayer());
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent e) {
+                  remove(e.getPlayer().getUniqueId());
+                  jobs.remove(e.getPlayer().getUniqueId());
+              }
+
+              @EventHandler
+              public void onBreak(BlockBreakEvent e) {
+                  Block b = e.getBlock();
+                  Player p = e.getPlayer();
+                  Job j = jobs.get(p.getUniqueId());
+                  if (j != null && j.name().equals("penambang") && b.getType() == Material.IRON_ORE
+                          && nearMine(b.getLocation())) {
+                      e.setCancelled(true);
+                      b.setType(Material.COBBLESTONE);
+                      plugin.addMoney(p, 20);
+                      VizkoRP.msg(p, "+$20");
+                      Bukkit.getScheduler().runTaskLater(plugin, () -> b.setType(Material.IRON_ORE), 600);
+                  } else if (!p.hasPermission("vizko.staff")) e.setCancelled(true);
+              }
+
+              @EventHandler
+              public void onPlace(BlockPlaceEvent e) {
+                  if (!e.getPlayer().hasPermission("vizko.staff"))
+                      e.setCancelled(true);
+              }
+          }
+          VIZKO_EOF
       - name: Compile
         run: mvn -B -U package || (sleep 30 && mvn -B -U package)
       - uses: actions/upload-artifact@v4
         with:
-          name: VizkoRP-v1.1
-          path: target/VizkoRP-v1.1.jar
+          name: VizkoRP-v1.3
+          path: target/VizkoRP-v1.3.jar
           if-no-files-found: error
