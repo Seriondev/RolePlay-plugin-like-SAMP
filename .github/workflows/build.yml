@@ -10,13 +10,13 @@ jobs:
           java-version: '21'
       - name: Tulis source
         run: |
-          mkdir -p src/main/java/id/vizko/rp src/main/resources
+          mkdir -p src/main/java/id/vizko/rp src/main/resources tools
           cat > pom.xml <<'VIZKO_EOF'
           <project xmlns="http://maven.apache.org/POM/4.0.0">
             <modelVersion>4.0.0</modelVersion>
             <groupId>id.vizko</groupId>
             <artifactId>VizkoRP</artifactId>
-            <version>1.4</version>
+            <version>1.5</version>
             <properties>
               <maven.compiler.release>21</maven.compiler.release>
               <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -30,12 +30,12 @@ jobs:
                 <version>1.21.11-R0.1-SNAPSHOT</version><scope>provided</scope>
               </dependency>
             </dependencies>
-            <build><finalName>VizkoRP-v1.4</finalName></build>
+            <build><finalName>VizkoRP-v1.5</finalName></build>
           </project>
           VIZKO_EOF
           cat > src/main/resources/plugin.yml <<'VIZKO_EOF'
           name: VizkoRP
-          version: '1.4'
+          version: '1.5'
           main: id.vizko.rp.VizkoRP
           api-version: '1.21'
           commands:
@@ -46,6 +46,7 @@ jobs:
             map: {usage: "/map <place|move|rotate|scale|delete|info>", permission: vizko.staff}
             setlokasi: {usage: "/setlokasi <nama>", permission: vizko.staff}
             lokasi: {usage: "/lokasi <nama>", permission: vizko.staff}
+            menu: {usage: "/menu"}
             senjata: {usage: "/senjata <pistol|smg|shotgun|sniper>"}
             peluru: {usage: "/peluru"}
             beli: {usage: "/beli <motor|mobil|pickup|truk>"}
@@ -73,6 +74,7 @@ jobs:
 
           public class VizkoRP extends JavaPlugin implements Listener {
               private Game game;
+              private Guns guns;
               private File file;
               private YamlConfiguration data;
 
@@ -86,15 +88,19 @@ jobs:
                   getServer().getPluginManager().registerEvents(game, this);
                   for (String c : new String[]{"setlokasi", "lokasi", "beli", "garasi", "simpan", "kerja"})
                       getCommand(c).setExecutor(game);
-                  Guns guns = new Guns(this);
+                  guns = new Guns(this);
                   getServer().getPluginManager().registerEvents(guns, this);
                   getCommand("senjata").setExecutor(guns);
                   getCommand("peluru").setExecutor(guns);
+                  Menu menu = new Menu(this);
+                  getServer().getPluginManager().registerEvents(menu, this);
+                  getCommand("menu").setExecutor(menu);
               }
 
               @Override
               public void onDisable() {
                   if (game != null) game.removeAll();
+                  if (guns != null) getServer().getOnlinePlayers().forEach(guns::unaim);
               }
 
               private void save() {
@@ -309,6 +315,15 @@ jobs:
 
           import java.util.*;
           import net.kyori.adventure.text.Component;
+          import org.bukkit.event.entity.EntityDamageByEntityEvent;
+          import org.bukkit.event.entity.PlayerDeathEvent;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.event.player.PlayerDropItemEvent;
+          import org.bukkit.event.player.PlayerItemHeldEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.inventory.meta.components.EquippableComponent;
+          import org.bukkit.potion.PotionEffect;
+          import org.bukkit.potion.PotionEffectType;
           import org.bukkit.*;
           import org.bukkit.command.Command;
           import org.bukkit.command.CommandExecutor;
@@ -329,17 +344,17 @@ jobs:
 
           public class Guns implements CommandExecutor, Listener {
               enum Gun {
-                  PISTOL(Material.IRON_HOE, 800, 100, 12, 5, 6, 1, 0.01, 40),
-                  SMG(Material.STONE_HOE, 2000, 200, 30, 3, 4, 1, 0.04, 40),
-                  SHOTGUN(Material.GOLDEN_HOE, 2500, 250, 6, 18, 3, 6, 0.09, 16),
-                  SNIPER(Material.NETHERITE_HOE, 6000, 400, 5, 30, 18, 1, 0.0, 100);
+                  PISTOL(Material.IRON_HOE, 800, 100, 12, 6, 6, 1, 0.02, 6.0, 30, 1),
+                  SMG(Material.STONE_HOE, 2000, 200, 30, 10, 4, 1, 0.04, 6.5, 40, 1),
+                  SHOTGUN(Material.GOLDEN_HOE, 2500, 250, 6, 20, 3, 6, 0.09, 4.5, 50, 0),
+                  SNIPER(Material.NETHERITE_HOE, 6000, 400, 5, 30, 18, 1, 0.0, 10.0, 70, 6);
                   final Material item; final long price, ammoPrice;
-                  final int clip, delay, damage, pellets, range; final double spread;
+                  final int clip, delay, damage, pellets, reload, zoom; final double spread, speed;
                   Gun(Material item, long price, long ammoPrice, int clip, int delay, int damage,
-                      int pellets, double spread, int range) {
+                      int pellets, double spread, double speed, int reload, int zoom) {
                       this.item = item; this.price = price; this.ammoPrice = ammoPrice; this.clip = clip;
                       this.delay = delay; this.damage = damage; this.pellets = pellets;
-                      this.spread = spread; this.range = range;
+                      this.spread = spread; this.speed = speed; this.reload = reload; this.zoom = zoom;
                   }
               }
 
@@ -347,12 +362,22 @@ jobs:
               private final NamespacedKey gunKey, clipKey, spareKey;
               private final Random random = new Random();
               private final Set<UUID> reloading = new HashSet<>();
+              private final Map<UUID, Integer> aiming = new HashMap<>();
+              private final Map<UUID, Integer> lastRight = new HashMap<>();
+              private final List<Bullet> bullets = new ArrayList<>();
+              private boolean dealing;
+
+              static class Bullet {
+                  Player owner; Location pos; Vector vel; double damage; int age;
+                  Bullet(Player o, Location p, Vector v, double d) { owner = o; pos = p; vel = v; damage = d; }
+              }
 
               Guns(VizkoRP plugin) {
                   this.plugin = plugin;
                   gunKey = new NamespacedKey(plugin, "gun");
                   clipKey = new NamespacedKey(plugin, "clip");
                   spareKey = new NamespacedKey(plugin, "spare");
+                  Bukkit.getScheduler().runTaskTimer(plugin, this::fly, 1, 1);
               }
 
               private Gun gunOf(ItemStack i) {
@@ -371,7 +396,47 @@ jobs:
                   m.getPersistentDataContainer().set(clipKey, PersistentDataType.INTEGER, clip);
                   m.getPersistentDataContainer().set(spareKey, PersistentDataType.INTEGER, spare);
                   m.displayName(Component.text(g.name() + " [" + clip + "/" + spare + "]"));
+                  m.setItemModel(new NamespacedKey("vizko", g.name().toLowerCase()));
                   i.setItemMeta(m);
+              }
+
+              private void pose(ItemStack i, Gun g, String suffix) {
+                  if (gunOf(i) != g) return;
+                  ItemMeta m = i.getItemMeta();
+                  m.setItemModel(new NamespacedKey("vizko", g.name().toLowerCase() + suffix));
+                  i.setItemMeta(m);
+              }
+
+              private boolean isAiming(Player p) {
+                  return Objects.equals(aiming.get(p.getUniqueId()), p.getInventory().getHeldItemSlot());
+              }
+
+              private void aim(Player p, Gun g) {
+                  aiming.put(p.getUniqueId(), p.getInventory().getHeldItemSlot());
+                  pose(p.getInventory().getItemInMainHand(), g, "_aim");
+                  if (g.zoom > 0) p.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS,
+                      PotionEffect.INFINITE_DURATION, g.zoom, false, false, false));
+                  if (g == Gun.SNIPER) {
+                      ItemStack o = new ItemStack(Material.PAPER);
+                      ItemMeta m = o.getItemMeta();
+                      EquippableComponent q = m.getEquippable();
+                      q.setSlot(EquipmentSlot.HEAD);
+                      q.setCameraOverlay(new NamespacedKey("vizko", "misc/scope"));
+                      m.setEquippable(q);
+                      o.setItemMeta(m);
+                      p.sendEquipmentChange(p, EquipmentSlot.HEAD, o);
+                  }
+              }
+
+              void unaim(Player p) {
+                  Integer slot = aiming.remove(p.getUniqueId());
+                  if (slot == null) return;
+                  ItemStack i = p.getInventory().getItem(slot);
+                  Gun g = gunOf(i);
+                  if (g != null) pose(i, g, "");
+                  p.removePotionEffect(PotionEffectType.SLOWNESS);
+                  ItemStack head = p.getInventory().getHelmet();
+                  p.sendEquipmentChange(p, EquipmentSlot.HEAD, head == null ? new ItemStack(Material.AIR) : head);
               }
 
               @Override
@@ -409,42 +474,126 @@ jobs:
                   ItemStack i = p.getInventory().getItemInMainHand();
                   Gun g = gunOf(i);
                   if (g == null || reloading.contains(p.getUniqueId()) || p.hasCooldown(g.item)) return;
-                  int clip = get(i, clipKey);
-                  if (clip <= 0) { p.sendActionBar(Component.text("Kosong, tekan F")); return; }
+                  if (get(i, clipKey) <= 0) { p.sendActionBar(Component.text("Kosong, tekan F")); return; }
                   p.setCooldown(g.item, g.delay);
+                  fire(p, g);
+                  if (g == Gun.SMG) for (int n = 1; n < 3; n++)
+                      Bukkit.getScheduler().runTaskLater(plugin, () -> fire(p, g), n * 2L);
+              }
+
+              private void fire(Player p, Gun g) {
+                  ItemStack i = p.getInventory().getItemInMainHand();
+                  if (!p.isOnline() || p.isDead() || gunOf(i) != g || reloading.contains(p.getUniqueId())) return;
+                  int clip = get(i, clipKey);
+                  if (clip <= 0) return;
+                  boolean ads = isAiming(p);
                   set(i, g, clip - 1, get(i, spareKey));
+                  pose(i, g, ads ? "_aimfire" : "_fire");
+                  int slot = p.getInventory().getHeldItemSlot();
+                  Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                      if (!reloading.contains(p.getUniqueId()))
+                          pose(p.getInventory().getItem(slot), g, isAiming(p) ? "_aim" : "");
+                  }, 2);
                   p.getWorld().playSound(p.getLocation(), Sound.ENTITY_FIREWORK_ROCKET_BLAST, 1f, 1.2f);
                   Location eye = p.getEyeLocation();
-                  Map<LivingEntity, Double> hits = new HashMap<>();
+                  double spread = g.pellets > 1 ? g.spread : ads ? g.spread * 0.15 : g.spread + 0.01;
                   for (int n = 0; n < g.pellets; n++) {
                       Vector dir = eye.getDirection().add(new Vector(random.nextGaussian(),
-                          random.nextGaussian(), random.nextGaussian()).multiply(g.spread)).normalize();
-                      RayTraceResult r = p.getWorld().rayTrace(eye, dir, g.range, FluidCollisionMode.NEVER, true, 0.1,
-                          e -> e != p && e instanceof LivingEntity && !(e instanceof ArmorStand)
-                              && !(e instanceof Player o && o.getGameMode() == GameMode.SPECTATOR));
-                      if (r != null && r.getHitEntity() instanceof LivingEntity t)
-                          hits.merge(t, (double) g.damage, Double::sum);
+                          random.nextGaussian(), random.nextGaussian()).multiply(spread)).normalize();
+                      bullets.add(new Bullet(p, eye.clone(), dir.multiply(g.speed), g.damage));
                   }
-                  hits.forEach((t, d) -> t.damage(d, p));
                   p.sendActionBar(Component.text(g.name() + " " + (clip - 1) + "/" + get(i, spareKey)));
+              }
+
+              private void fly() {
+                  Map<LivingEntity, Double> hits = new HashMap<>();
+                  Map<LivingEntity, Player> by = new HashMap<>();
+                  bullets.removeIf(b -> {
+                      World w = b.pos.getWorld();
+                      Location end = b.pos.clone().add(b.vel);
+                      if (++b.age > 60 || !b.owner.isOnline()
+                              || !w.isChunkLoaded(end.getBlockX() >> 4, end.getBlockZ() >> 4)) return true;
+                      double len = b.vel.length();
+                      Vector dir = b.vel.clone().normalize();
+                      RayTraceResult r = w.rayTrace(b.pos, dir, len, FluidCollisionMode.NEVER, true, 0.1,
+                          e -> e != b.owner && e instanceof LivingEntity && !(e instanceof ArmorStand)
+                              && !(e instanceof Player o && o.getGameMode() == GameMode.SPECTATOR));
+                      double stop = r == null ? len : r.getHitPosition().distance(b.pos.toVector());
+                      for (double d = 2; d < stop; d += 1.5)
+                          w.spawnParticle(Particle.CRIT, b.pos.clone().add(dir.clone().multiply(d)), 1, 0, 0, 0, 0);
+                      if (r != null) {
+                          if (r.getHitEntity() instanceof LivingEntity t) {
+                              hits.merge(t, b.damage, Double::sum);
+                              by.put(t, b.owner);
+                          }
+                          return true;
+                      }
+                      b.pos = end;
+                      b.vel.setY(b.vel.getY() - 0.05);
+                      return false;
+                  });
+                  dealing = true;
+                  hits.forEach((t, d) -> t.damage(d, by.get(t)));
+                  dealing = false;
               }
 
               @EventHandler
               public void onUse(PlayerInteractEvent e) {
-                  if (e.getHand() != EquipmentSlot.HAND || gunOf(e.getItem()) == null) return;
-                  if (e.getAction() == Action.RIGHT_CLICK_AIR || e.getAction() == Action.RIGHT_CLICK_BLOCK) {
-                      e.setCancelled(true);
-                      shoot(e.getPlayer());
-                  }
+                  Gun g = gunOf(e.getItem());
+                  if (e.getHand() != EquipmentSlot.HAND || g == null || e.getAction() == Action.PHYSICAL) return;
+                  e.setCancelled(true);
+                  if (e.getAction() == Action.LEFT_CLICK_AIR || e.getAction() == Action.LEFT_CLICK_BLOCK) shoot(e.getPlayer());
+                  else toggle(e.getPlayer(), g);
+              }
+
+              private void toggle(Player p, Gun g) {
+                  int now = Bukkit.getCurrentTick();
+                  Integer last = lastRight.put(p.getUniqueId(), now);
+                  if ((last != null && now - last < 6) || reloading.contains(p.getUniqueId())) return;
+                  if (isAiming(p)) unaim(p);
+                  else aim(p, g);
               }
 
               @EventHandler
               public void onUseEntity(PlayerInteractEntityEvent e) {
-                  if (e.getHand() != EquipmentSlot.HAND
-                          || gunOf(e.getPlayer().getInventory().getItemInMainHand()) == null) return;
+                  Gun g = gunOf(e.getPlayer().getInventory().getItemInMainHand());
+                  if (e.getHand() != EquipmentSlot.HAND || g == null) return;
                   e.setCancelled(true);
-                  shoot(e.getPlayer());
+                  toggle(e.getPlayer(), g);
               }
+
+              @EventHandler
+              public void onPunch(EntityDamageByEntityEvent e) {
+                  if (dealing || !(e.getDamager() instanceof Player p)
+                          || gunOf(p.getInventory().getItemInMainHand()) == null) return;
+                  e.setCancelled(true);
+                  shoot(p);
+              }
+
+              @EventHandler
+              public void onSlot(PlayerItemHeldEvent e) { unaim(e.getPlayer()); }
+
+              @EventHandler
+              public void onDrop(PlayerDropItemEvent e) {
+                  unaim(e.getPlayer());
+                  ItemStack i = e.getItemDrop().getItemStack();
+                  Gun g = gunOf(i);
+                  if (g != null) {
+                      pose(i, g, "");
+                      e.getItemDrop().setItemStack(i);
+                  }
+              }
+
+              @EventHandler
+              public void onClickInv(InventoryClickEvent e) {
+                  if (e.getWhoClicked() instanceof Player p) unaim(p);
+              }
+
+              @EventHandler
+              public void onDeath(PlayerDeathEvent e) { unaim(e.getEntity()); }
+
+              @EventHandler
+              public void onLeave(PlayerQuitEvent e) { unaim(e.getPlayer()); }
 
               @EventHandler
               public void onReload(PlayerSwapHandItemsEvent e) {
@@ -455,17 +604,289 @@ jobs:
                   e.setCancelled(true);
                   int slot = p.getInventory().getHeldItemSlot();
                   if (get(i, clipKey) >= g.clip || get(i, spareKey) <= 0 || !reloading.add(p.getUniqueId())) return;
+                  unaim(p);
+                  pose(p.getInventory().getItemInMainHand(), g, "_reload");
                   p.sendActionBar(Component.text("Reload..."));
                   Bukkit.getScheduler().runTaskLater(plugin, () -> {
                       reloading.remove(p.getUniqueId());
                       ItemStack now = p.getInventory().getItem(slot);
-                      if (!p.isOnline() || p.getInventory().getHeldItemSlot() != slot || gunOf(now) != g) return;
+                      if (gunOf(now) != g) return;
+                      pose(now, g, "");
+                      if (!p.isOnline() || p.getInventory().getHeldItemSlot() != slot) return;
                       int take = Math.min(g.clip - get(now, clipKey), get(now, spareKey));
                       set(now, g, get(now, clipKey) + take, get(now, spareKey) - take);
                       p.sendActionBar(Component.text("Siap"));
-                  }, 40);
+                  }, g.reload);
               }
           }
+          VIZKO_EOF
+          cat > src/main/java/id/vizko/rp/Menu.java <<'VIZKO_EOF'
+          package id.vizko.rp;
+
+          import java.util.HashMap;
+          import java.util.Map;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Material;
+          import org.bukkit.NamespacedKey;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.inventory.InventoryClickEvent;
+          import org.bukkit.event.inventory.InventoryDragEvent;
+          import org.bukkit.inventory.Inventory;
+          import org.bukkit.inventory.InventoryHolder;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
+
+          public class Menu implements CommandExecutor, Listener {
+              static class Page implements InventoryHolder {
+                  final Map<Integer, String> actions = new HashMap<>();
+                  Inventory inv;
+                  @Override public Inventory getInventory() { return inv; }
+              }
+
+              private final VizkoRP plugin;
+
+              Menu(VizkoRP plugin) { this.plugin = plugin; }
+
+              private void put(Page p, int slot, Material m, String model, String name, String action) {
+                  ItemStack i = new ItemStack(m);
+                  ItemMeta meta = i.getItemMeta();
+                  meta.displayName(Component.text(name, NamedTextColor.LIGHT_PURPLE)
+                      .decoration(TextDecoration.ITALIC, false));
+                  if (model != null) meta.setItemModel(new NamespacedKey("vizko", model));
+                  i.setItemMeta(meta);
+                  p.inv.setItem(slot, i);
+                  if (action != null) p.actions.put(slot, action);
+              }
+
+              private void open(Player pl, String page) {
+                  Page p = new Page();
+                  p.inv = Bukkit.createInventory(p, 27, Component.text("VizkoRP • " + page + " • $" + plugin.money(pl)));
+                  for (int s = 0; s < 27; s++) put(p, s, Material.BLACK_STAINED_GLASS_PANE, null, " ", null);
+                  switch (page) {
+                      case "Senjata" -> {
+                          String[] g = {"pistol", "smg", "shotgun", "sniper"};
+                          int[] price = {800, 2000, 2500, 6000};
+                          for (int n = 0; n < 4; n++)
+                              put(p, 10 + n * 2, Material.PAPER, g[n], g[n] + " $" + price[n], "senjata " + g[n]);
+                          put(p, 22, Material.GOLD_NUGGET, null, "Beli peluru (senjata di tangan)", "peluru");
+                      }
+                      case "Kendaraan" -> {
+                          String[] v = {"motor", "mobil", "pickup", "truk"};
+                          int[] price = {400, 1500, 2500, 5000};
+                          for (int n = 0; n < 4; n++) {
+                              boolean own = plugin.owns(pl, v[n].toUpperCase());
+                              put(p, 10 + n * 2, Material.PAPER, v[n], v[n] + (own ? " (keluarkan)" : " $" + price[n]),
+                                  (own ? "garasi " : "beli ") + v[n]);
+                          }
+                          put(p, 22, Material.BARRIER, null, "Simpan kendaraan", "simpan");
+                      }
+                      case "Kerja" -> {
+                          put(p, 10, Material.CHEST, null, "Trucker $300", "kerja trucker");
+                          put(p, 12, Material.BUNDLE, null, "Kurir $150", "kerja kurir");
+                          put(p, 14, Material.IRON_PICKAXE, null, "Penambang $20/ore", "kerja penambang");
+                          put(p, 16, Material.BARRIER, null, "Batal kerja", "kerja batal");
+                      }
+                      case "Staff" -> {
+                          put(p, 10, Material.GRASS_BLOCK, null, "Taruh block di tangan", "map place");
+                          put(p, 11, Material.STICK, null, "Putar 45°", "map rotate 45");
+                          put(p, 12, Material.SLIME_BALL, null, "Scale 2x", "map scale 2");
+                          put(p, 13, Material.SNOWBALL, null, "Scale 1x", "map scale 1");
+                          put(p, 14, Material.BARRIER, null, "Hapus object", "map delete");
+                          int s = 18;
+                          for (String n : plugin.spots())
+                              if (s < 26) put(p, s++, Material.COMPASS, null, "Ke " + n, "lokasi " + n);
+                      }
+                      default -> {
+                          put(p, 10, Material.PAPER, "pistol", "Senjata", "@Senjata");
+                          put(p, 12, Material.PAPER, "mobil", "Kendaraan", "@Kendaraan");
+                          put(p, 14, Material.EMERALD, null, "Pekerjaan", "@Kerja");
+                          if (pl.hasPermission("vizko.staff")) put(p, 16, Material.COMMAND_BLOCK, null, "Staff", "@Staff");
+                      }
+                  }
+                  if (!page.equals("Menu")) put(p, 26, Material.ARROW, null, "Kembali", "@Menu");
+                  pl.openInventory(p.inv);
+              }
+
+              @Override
+              public boolean onCommand(CommandSender s, Command c, String label, String[] a) {
+                  if (s instanceof Player p) open(p, "Menu");
+                  return true;
+              }
+
+              @EventHandler
+              public void onClick(InventoryClickEvent e) {
+                  if (!(e.getView().getTopInventory().getHolder() instanceof Page page)) return;
+                  e.setCancelled(true);
+                  if (e.getClickedInventory() != page.inv || !(e.getWhoClicked() instanceof Player p)) return;
+                  String a = page.actions.get(e.getSlot());
+                  if (a == null) return;
+                  Bukkit.getScheduler().runTask(plugin, () -> {
+                      if (a.startsWith("@")) open(p, a.substring(1));
+                      else {
+                          p.closeInventory();
+                          p.performCommand(a);
+                      }
+                  });
+              }
+
+              @EventHandler
+              public void onDrag(InventoryDragEvent e) {
+                  if (e.getView().getTopInventory().getHolder() instanceof Page) e.setCancelled(true);
+              }
+          }
+          VIZKO_EOF
+          cat > tools/pack.py <<'VIZKO_EOF'
+          import base64, json, os, struct, uuid, zlib, zipfile
+          C = {'black':(30,30,34),'dark':(62,64,72),'gray':(120,124,134),'light':(190,194,202),
+               'white':(238,238,240),'red':(196,48,48),'blue':(44,92,196),'yellow':(232,180,40),
+               'glass':(130,196,232),'wood':(130,86,48),'green':(84,100,62),'lamp':(255,240,170),
+               'orange':(240,130,30),'tan':(188,160,116),'chrome':(216,224,232),'tire':(20,20,22)}
+          N = list(C)
+
+          def png(w, h, px):
+              raw = b''.join(b'\0' + b''.join(bytes(px(x, y)) for x in range(w)) for y in range(h))
+              ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+              return b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) \
+                  + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b'')
+
+          def pal(x, y):
+              i = (y // 8) * 4 + x // 8
+              s = -18 if x % 8 in (0, 7) or y % 8 in (0, 7) else 0
+              return tuple(max(0, v + s) for v in C[N[i]]) + (255,)
+
+          def scope(x, y):
+              dx, dy = x - 127.5, y - 127.5
+              d = (dx * dx + dy * dy) ** 0.5
+              if d > 118: return (0, 0, 0, 255)
+              if d > 112: return (20, 20, 20, 255)
+              if (abs(dx) < 1 or abs(dy) < 1) and d > 3: return (0, 0, 0, 255)
+              if abs(dx) < 6 and dy > 0 and int(dy) % 16 == 0: return (0, 0, 0, 255)
+              return (0, 0, 0, 0)
+
+          def b(x1, y1, z1, x2, y2, z2, c): return ([x1, y1, z1], [x2, y2, z2], c)
+
+          GUNS = {
+           'pistol': [b(7,8,3,9,10.5,12,'dark'), b(7.2,7,4,8.8,8,11,'gray'), b(7.1,3,9,8.9,8,11.5,'wood'),
+                      b(7.6,5.5,7,8.4,7,9,'black'), b(7.7,10.5,3.5,8.3,11,4.2,'orange'), b(7.3,10.5,11,8.7,11,11.6,'black')],
+           'smg': [b(6.8,7.5,1,9.2,10.5,13,'dark'), b(7.4,8.3,-3,8.6,9.5,1,'black'), b(7.2,2,4,8.8,7.5,6.5,'gray'),
+                   b(7.1,3.5,10,8.9,7.5,12,'black'), b(7.4,8,13,8.6,9,18,'gray'), b(7.3,6,18,8.7,10,19,'black'),
+                   b(7.6,10.5,2,8.4,11.5,3,'orange'), b(7.2,10.5,10,8.8,11.5,11,'black')],
+           'shotgun': [b(7,8.5,-8,8,9.7,8,'black'), b(8,8.5,-8,9,9.7,8,'black'), b(7,7,-4,9,8.5,3,'wood'),
+                       b(6.8,6.8,8,9.2,10,14,'dark'), b(7,5,14,9,9,23,'wood'), b(7.5,5,11,8.5,6.8,13,'black'),
+                       b(7.8,9.7,-8,8.2,10.3,-7,'yellow')],
+           'sniper': [b(7.4,8,-14,8.6,9.2,2,'black'), b(7,7.6,-16,9,9.6,-14,'dark'), b(6.8,7,2,9.2,9.8,14,'green'),
+                      b(7,4,14,9,9,24,'green'), b(7.3,3,6,8.7,7,8.5,'dark'), b(7.3,3.5,11,8.7,7,13,'black'),
+                      b(7,10.6,3,9,12.6,13,'black'), b(6.7,10.3,1,9.3,12.9,3,'dark'), b(6.7,10.3,13,9.3,12.9,15,'dark'),
+                      b(7.6,9.8,5,8.4,10.6,6,'gray'), b(7.6,9.8,10,8.4,10.6,11,'gray')],
+          }
+
+          def wheels(xs, zs, r):
+              out = []
+              for x1, x2 in xs:
+                  for z in zs:
+                      out += [b(x1,1,z-r,x2,2*r-1,z+r,'tire'), b(x1,0,z-r+1,x2,2*r,z+r-1,'tire'),
+                              b(x1-0.2,r-1,z-1,x2+0.2,r+1,z+1,'chrome')]
+              return out
+
+          def car(body):
+              return wheels([(0,2.5),(13.5,16)], [-3,19], 3) + [
+                  b(1,2,-8,15,6,24,body), b(2,6,-7,14,7,0,body), b(2,6,19,14,7.5,23,body),
+                  b(2,6,1,14,10,17,'glass'), b(1.8,10,3,14.2,11,16,body), b(1.8,6,8,14.2,10,9,body),
+                  b(2,3,-8.5,5,5,-8,'lamp'), b(11,3,-8.5,14,5,-8,'lamp'), b(5.5,3,-8.4,10.5,5,-8,'black'),
+                  b(2,3,24,5,5,24.5,'red'), b(11,3,24,14,5,24.5,'red'), b(0.5,1.5,-9,15.5,2.8,-7,'dark'),
+                  b(0.5,1.5,23,15.5,2.8,25,'dark'), b(0,7,2,1,8,3.5,body), b(15,7,2,16,8,3.5,body)]
+
+          VEH = {
+           'motor': wheels([(7,9)], [-3,19], 4) + [
+              b(6,4,2,10,8,14,'red'), b(6.5,8,3,9.5,10,8,'red'), b(6.3,8,9,9.7,9.2,16,'black'),
+              b(6.8,3,5,9.2,4.5,11,'gray'), b(7,4,-3,9,12,-1,'chrome'), b(2,12,-2,14,13,-1,'black'),
+              b(6,9,-4.5,10,11.5,-3,'lamp'), b(9.5,3,10,11,4.5,21,'chrome'), b(6.5,8,16,9.5,9,21,'red')],
+           'mobil': car('blue'),
+           'pickup': wheels([(0,2.5),(13.5,16)], [-3,19], 3) + [
+              b(1,2,-8,15,6,24,'red'), b(2,6,-7,14,8,0,'red'), b(2,6,0,14,11,9,'glass'), b(1.8,11,0,14.2,12,9,'red'),
+              b(1,6,10,2,9,24,'red'), b(14,6,10,15,9,24,'red'), b(2,6,23,14,9,24,'red'), b(2,6,10,14,6.3,23,'dark'),
+              b(2,4,-8.5,5,6,-8,'lamp'), b(11,4,-8.5,14,6,-8,'lamp'), b(5.5,3,-8.4,10.5,6,-8,'chrome'),
+              b(0.5,1.5,-9,15.5,3,-7,'chrome')],
+           'truk': wheels([(-0.5,2.5),(13.5,16.5)], [-9,17,24], 4) + [
+              b(3,3,-14,13,5,30,'black'), b(1,5,-14,15,12,-4,'yellow'), b(1.5,12,-14,14.5,18,-4,'glass'),
+              b(1,18,-14,15,20,-4,'yellow'), b(1,12,-6,15,18,-4,'yellow'), b(0,5,-2,16,23,31,'white'),
+              b(-0.2,11,-2,16.2,13,31,'blue'), b(2,6,-14.5,5,8,-14,'lamp'), b(11,6,-14.5,14,8,-14,'lamp'),
+              b(5,6,-14.4,11,11,-14,'dark'), b(0.5,3,-15,15.5,5,-13,'chrome'), b(13,5,-3,14.5,22,-2,'chrome')],
+          }
+
+          def elements(boxes):
+              out = []
+              for f, t, c in boxes:
+                  i = N.index(c)
+                  u, v = (i % 4) * 4, (i // 4) * 4
+                  out.append({'from': f, 'to': t, 'faces': {s: {'uv': [u+1, v+1, u+3, v+3], 'texture': '#0'}
+                              for s in ('north','south','east','west','up','down')}})
+              return out
+
+          FP = {'pistol': ([1.5,2,0], [-8.96,5.3,0]), 'smg': ([1.5,2,-1], [-8.96,5,0]),
+                'shotgun': ([1.5,2,-2], [-8.96,6,-1]), 'sniper': ([1.5,2,-2], [-8.96,4,0])}
+
+          def display(t, rx=0, hide=False):
+              s = [0,0,0] if hide else [1,1,1]
+              first = {'rotation': [rx,0,0], 'translation': t, 'scale': s}
+              third = {'rotation': [rx,0,0], 'translation': [0,2,0], 'scale': [0.8,0.8,0.8]}
+              return {'firstperson_righthand': first, 'firstperson_lefthand': first,
+                      'thirdperson_righthand': third, 'thirdperson_lefthand': third,
+                      'gui': {'rotation': [20,90,0], 'translation': [0,0,0], 'scale': [0.55,0.55,0.55]},
+                      'ground': {'scale': [0.5,0.5,0.5]}}
+
+          def build(out):
+              tex = png(32, 32, pal)
+              files = {'pack.mcmeta': json.dumps({'pack': {'description': 'VizkoRP', 'pack_format': 75,
+                       'min_format': 75, 'max_format': 75}}).encode(),
+                       'assets/vizko/textures/item/palette.png': tex,
+                       'assets/vizko/textures/misc/scope.png': png(256, 256, scope)}
+              def model(name, boxes, disp=None):
+                  m = {'textures': {'0': 'vizko:item/palette', 'particle': 'vizko:item/palette'},
+                       'elements': elements(boxes)}
+                  if disp: m['display'] = disp
+                  files[f'assets/vizko/models/item/{name}.json'] = json.dumps(m).encode()
+                  files[f'assets/vizko/items/{name}.json'] = json.dumps({'hand_animation_on_swap': False,
+                      'model': {'type': 'minecraft:model', 'model': f'vizko:item/{name}'}}).encode()
+              for n, boxes in GUNS.items():
+                  hip, aim = FP[n]
+                  back = [hip[0], hip[1] + 0.5, hip[2] + (4 if n in ('shotgun', 'sniper') else 2)]
+                  kick = {'pistol': 18, 'smg': 6, 'shotgun': 25, 'sniper': 14}[n]
+                  model(n, boxes, display(hip))
+                  model(n + '_aim', boxes, display(aim, hide=n == 'sniper'))
+                  model(n + '_fire', boxes, display(back, kick))
+                  model(n + '_aimfire', boxes, display([aim[0], aim[1], aim[2] + 2], kick // 3, n == 'sniper'))
+                  model(n + '_reload', boxes, display([hip[0], hip[1] - 2, hip[2]], -35 if n != 'shotgun' else 35))
+              for n, boxes in VEH.items():
+                  model(n, boxes)
+              os.makedirs(out + '/bbmodel', exist_ok=True)
+              with zipfile.ZipFile(out + '/VizkoRP-pack-v1.5.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+                  for k, v in files.items():
+                      z.writestr(k, v)
+              src = 'data:image/png;base64,' + base64.b64encode(tex).decode()
+              for n, boxes in {**GUNS, **VEH}.items():
+                  els = []
+                  for e in elements(boxes):
+                      for face in e['faces'].values():
+                          face['texture'] = 0
+                      els.append({**e, 'name': 'cube', 'type': 'cube', 'uuid': str(uuid.uuid4())})
+                  bb = {'meta': {'format_version': '4.10', 'model_format': 'java_block', 'box_uv': False},
+                        'name': n, 'resolution': {'width': 16, 'height': 16}, 'elements': els,
+                        'outliner': [e['uuid'] for e in els],
+                        'textures': [{'id': '0', 'name': 'palette.png', 'uuid': str(uuid.uuid4()),
+                                      'uv_width': 16, 'uv_height': 16, 'source': src}]}
+                  with open(f'{out}/bbmodel/{n}.bbmodel', 'w') as f:
+                      json.dump(bb, f)
+
+          build('dist')
           VIZKO_EOF
           cat > src/main/java/id/vizko/rp/Game.java <<'VIZKO_EOF'
           package id.vizko.rp;
@@ -484,6 +905,8 @@ jobs:
           import org.bukkit.event.block.BlockPlaceEvent;
           import org.bukkit.event.player.PlayerInteractEntityEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.inventory.meta.ItemMeta;
           import org.bukkit.util.Transformation;
           import org.joml.Quaternionf;
           import org.joml.Vector3f;
@@ -496,7 +919,7 @@ jobs:
               }
 
               static class Car {
-                  Type type; BlockDisplay seat; Interaction click;
+                  Type type; ItemDisplay seat; Interaction click;
                   final List<Entity> parts = new ArrayList<>();
                   double speed; float yaw;
               }
@@ -514,16 +937,6 @@ jobs:
               }
 
               // ---------- kendaraan ----------
-              private BlockDisplay box(Location l, Material m, float x, float y, float z, float w, float h, float d) {
-                  return l.getWorld().spawn(l, BlockDisplay.class, e -> {
-                      e.setBlock(m.createBlockData());
-                      e.setPersistent(false);
-                      e.setTeleportDuration(2);
-                      e.setTransformation(new Transformation(new Vector3f(x - w / 2, y - 0.6f, z - d / 2),
-                          new Quaternionf(), new Vector3f(w, h, d), new Quaternionf()));
-                  });
-              }
-
               private void spawn(Player p, Type type) {
                   remove(p.getUniqueId());
                   Car c = new Car();
@@ -532,36 +945,18 @@ jobs:
                   Location l = p.getLocation().add(0, 0.6, 0);
                   l.setYaw(c.yaw);
                   l.setPitch(0);
-                  c.seat = box(l, Material.BLACK_CONCRETE, 0, 0.35f, 0, 0.5f, 0.15f, 0.5f);
-                  List<BlockDisplay> b = new ArrayList<>();
-                  Material wheel = Material.BLACK_CONCRETE;
-                  if (type == Type.MOTOR) {
-                      b.add(box(l, wheel, 0, 0, 0.7f, 0.2f, 0.6f, 0.6f));
-                      b.add(box(l, wheel, 0, 0, -0.7f, 0.2f, 0.6f, 0.6f));
-                      b.add(box(l, Material.RED_CONCRETE, 0, 0.3f, 0, 0.35f, 0.35f, 1.3f));
-                      b.add(box(l, Material.GRAY_CONCRETE, 0, 0.65f, 0.55f, 0.8f, 0.1f, 0.1f));
-                  } else {
-                      float len = type == Type.TRUK ? 5f : 3f;
-                      for (float x : new float[]{-0.85f, 0.85f})
-                          for (float z : new float[]{len / 2 - 0.5f, -len / 2 + 0.5f})
-                              b.add(box(l, wheel, x, 0, z, 0.3f, 0.65f, 0.65f));
-                      Material body = type == Type.MOBIL ? Material.BLUE_CONCRETE
-                          : type == Type.PICKUP ? Material.RED_CONCRETE : Material.YELLOW_CONCRETE;
-                      b.add(box(l, body, 0, 0.25f, 0, 1.7f, 0.3f, len));
-                      if (type == Type.MOBIL) {
-                          b.add(box(l, Material.LIGHT_BLUE_STAINED_GLASS, 0, 0.55f, -0.2f, 1.5f, 0.8f, 1.4f));
-                          b.add(box(l, body, 0, 1.35f, -0.2f, 1.55f, 0.12f, 1.45f));
-                      } else {
-                          b.add(box(l, Material.LIGHT_BLUE_STAINED_GLASS, 0, 0.55f, len / 2 - 1f, 1.6f, 1f, 1f));
-                          if (type == Type.TRUK)
-                              b.add(box(l, Material.WHITE_CONCRETE, 0, 0.6f, -1.2f, 1.8f, 1.8f, 2.5f));
-                          else {
-                              b.add(box(l, body, -0.8f, 0.55f, -0.9f, 0.1f, 0.4f, 1.2f));
-                              b.add(box(l, body, 0.8f, 0.55f, -0.9f, 0.1f, 0.4f, 1.2f));
-                          }
-                      }
-                  }
-                  c.parts.addAll(b);
+                  float s = type == Type.TRUK ? 2.2f : type == Type.MOTOR ? 1.4f : 1.8f;
+                  c.seat = l.getWorld().spawn(l, ItemDisplay.class, e -> {
+                      ItemStack i = new ItemStack(Material.PAPER);
+                      ItemMeta m = i.getItemMeta();
+                      m.setItemModel(new NamespacedKey("vizko", type.name().toLowerCase()));
+                      i.setItemMeta(m);
+                      e.setItemStack(i);
+                      e.setPersistent(false);
+                      e.setTeleportDuration(2);
+                      e.setTransformation(new Transformation(new Vector3f(0, s / 2 - 0.6f, 0),
+                          new Quaternionf(), new Vector3f(s, s, s), new Quaternionf()));
+                  });
                   c.click = l.getWorld().spawn(l, Interaction.class, e -> {
                       e.setPersistent(false);
                       e.setInteractionWidth(1.8f);
@@ -753,8 +1148,13 @@ jobs:
           VIZKO_EOF
       - name: Compile
         run: mvn -B -U package || (sleep 30 && mvn -B -U package)
+      - name: Resource pack dan bbmodel
+        run: |
+          mkdir -p dist
+          python3 tools/pack.py
+          cp target/VizkoRP-v1.5.jar dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: VizkoRP-v1.4
-          path: target/VizkoRP-v1.4.jar
+          name: VizkoRP-v1.5
+          path: dist
           if-no-files-found: error
